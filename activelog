@@ -1,0 +1,995 @@
+package com.qtivelxg;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.minecraft.command.permission.Permission;
+import net.minecraft.command.permission.PermissionLevel;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.command.CommandManager;
+import net.minecraft.server.command.ServerCommandSource;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.text.Text;
+import net.minecraft.util.math.Vec3d;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+
+public class Qtivelxg implements ModInitializer {
+    public static final Logger LOGGER = LoggerFactory.getLogger("qtivelxg");
+
+    private static volatile MinecraftServer server;
+    private static volatile ScheduledExecutorService coordScheduler;
+    private static volatile ScheduledFuture<?> coordFuture;
+    private static volatile ExecutorService ioExecutor;
+
+    private static final Map<UUID, SessionRecord> SESSIONS = new ConcurrentHashMap<>();
+
+    
+    public static class SessionRecord {
+        public final UUID uuid;
+        public volatile String name;
+        public volatile Instant joinTime, lastSeen, lastLeave, firstJoin;
+        public volatile long totalPlayMillis;
+        public volatile int joinCount, deaths;
+        public volatile String lastIp, lastDim, lastDeathCause;
+        public volatile Vec3d lastPos, lastLoginPos, lastLogoutPos, lastDeathPos;
+        public volatile String lastLoginDim, lastLogoutDim, lastDeathDim;
+        public volatile Instant lastLoginAt, lastLogoutAt, lastDeathAt, lastSignificantMove;
+        public volatile double distanceMoved;
+        public final Map<String, Integer> anomalyCounts = new ConcurrentHashMap<>();
+        public final Deque<InventorySnapshot> invHistory = new ArrayDeque<>();
+
+        public SessionRecord(UUID uuid, String name) { this.uuid = uuid; this.name = name; }
+    }
+
+    public static class InventorySnapshot {
+        public final Instant takenAt;
+        public final String serialized;
+        public InventorySnapshot(Instant t, String s) { takenAt = t; serialized = s; }
+    }
+
+    
+    public static class Config {
+        private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+        private static final Path PATH = FabricLoader.getInstance().getConfigDir().resolve("qtivelxg.json");
+        private static volatile Config INSTANCE = new Config();
+
+        public String logDir = "activelogger-logs";
+        public int coordIntervalSeconds = 100;
+        public int coordDeltaThreshold = 32;
+        public int coordTeleportThreshold = 1000;
+        public int afkThresholdSeconds = 300;
+        public int speedSuspicionBlocksPerSecond = 50;
+        public boolean logIps = true, logCoords = true, logActivity = true, logSessions = true;
+        public boolean logChat = true, logDeaths = true;
+        public boolean logLoginLocs = true, logLogoutLocs = true, logDeathLocs = true;
+        public boolean sharedIpFlag = true, persistSessions = true;
+        public boolean logReal = true;
+        public int inventoryHistoryDepth = 3, commandChunkChars = 4000, searchLineCap = 100;
+        public int geoCacheHours = 12;
+        public int geoRateLimitPerMinute = 37;
+        public String geoApiHost = "ip-api.com";
+
+        public static Config get() { return INSTANCE; }
+
+        public static void load() {
+            try {
+                if (Files.exists(PATH)) {
+                    INSTANCE = GSON.fromJson(Files.readString(PATH), Config.class);
+                    if (INSTANCE == null) INSTANCE = new Config();
+                } else save();
+            } catch (IOException e) { LOGGER.error("config load failed", e); }
+        }
+
+        public static void save() {
+            try {
+                Files.createDirectories(PATH.getParent());
+                Files.writeString(PATH, GSON.toJson(INSTANCE));
+            } catch (IOException e) { LOGGER.error("config save failed", e); }
+        }
+    }
+
+    
+    public static class LogManager {
+        public static final String IPS = "ipslog.txt", LOCS = "locationslog.txt",
+                ACTIVITY = "activitylog.txt", SESSIONS = "sessionslog.txt",
+                CHAT = "chatlog.txt", DEATHS = "deathlog.txt",
+                LOGIN = "loginlocs.txt", LOGOUT = "logoutlocs.txt", DEATHLOCS = "deathlocs.txt",
+                REAL = "real.log";
+
+        private static final ReentrantLock LOCK = new ReentrantLock();
+        private static volatile Path baseDir;
+        private static final AtomicLong DROPPED = new AtomicLong();
+
+        public static void init() {
+            baseDir = Path.of(Config.get().logDir).toAbsolutePath();
+            try { Files.createDirectories(baseDir); } catch (IOException e) { LOGGER.error("mkdir failed", e); }
+        }
+
+        public static void append(String file, String content) {
+            if (baseDir == null) init();
+            ExecutorService ex = ioExecutor;
+            Runnable task = () -> writeNow(file, content);
+            if (ex == null || ex.isShutdown()) task.run(); else ex.execute(task);
+        }
+
+        private static void writeNow(String file, String content) {
+            LOCK.lock();
+            try {
+                Files.writeString(baseDir.resolve(file), content + System.lineSeparator(),
+                        StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException e) { DROPPED.incrementAndGet(); LOGGER.error("write failed: {}", file, e); }
+            finally { LOCK.unlock(); }
+        }
+
+        public static String read(String file) {
+            if (baseDir == null) init();
+            try {
+                Path f = baseDir.resolve(file);
+                return Files.exists(f) ? Files.readString(f, StandardCharsets.UTF_8) : "(empty)";
+            } catch (IOException e) { return "read error: " + e.getMessage(); }
+        }
+
+        public static long dropped() { return DROPPED.get(); }
+        public static Path dir() { return baseDir; }
+    }
+
+    
+    public static class GeoEntry {
+        public final String ip, country, countryCode, region, regionName, city, zip, timezone, isp, org, asn;
+        public final double lat, lon;
+        public final boolean proxy, hosting, mobile;
+        public final Instant fetchedAt;
+
+        public GeoEntry(String ip, String country, String countryCode, String region, String regionName,
+                        String city, String zip, String timezone, String isp, String org, String asn,
+                        double lat, double lon, boolean proxy, boolean hosting, boolean mobile, Instant at) {
+            this.ip=ip; this.country=country; this.countryCode=countryCode; this.region=region;
+            this.regionName=regionName; this.city=city; this.zip=zip; this.timezone=timezone;
+            this.isp=isp; this.org=org; this.asn=asn; this.lat=lat; this.lon=lon;
+            this.proxy=proxy; this.hosting=hosting; this.mobile=mobile; this.fetchedAt=at;
+        }
+
+        public String oneLine() {
+            return String.format("country=%s countryCode=%s region=%s city=%s zip=%s lat=%.4f lon=%.4f timezone=%s isp=%s org=%s as=%s proxy=%b hosting=%b mobile=%b",
+                    nz(country), nz(countryCode), nz(regionName), nz(city), nz(zip), lat, lon,
+                    nz(timezone), nz(isp), nz(org), nz(asn), proxy, hosting, mobile);
+        }
+        private static String nz(String s) { return s == null || s.isBlank() ? "-" : s; }
+    }
+
+    public static class GeoService {
+        private static final HttpClient HTTP = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(8)).build();
+        private static final Map<String, GeoEntry> CACHE = new ConcurrentHashMap<>();
+        private static final Queue<GeoRequest> QUEUE = new ConcurrentLinkedQueue<>();
+        private static ScheduledExecutorService worker;
+        private static final AtomicLong LAST = new AtomicLong(0);
+
+        public static class GeoRequest {
+            final String ip;
+            final Consumer<GeoEntry> callback;
+            GeoRequest(String ip, Consumer<GeoEntry> cb) { this.ip = ip; this.callback = cb; }
+        }
+
+        public static void start() {
+            stop();
+            worker = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "Qtivelxg-Geo"); t.setDaemon(true); return t;
+            });
+            long period = Math.max(800L, 60_000L / Math.max(1, Config.get().geoRateLimitPerMinute));
+            worker.scheduleAtFixedRate(GeoService::drainOne, 0, period, TimeUnit.MILLISECONDS);
+        }
+
+        public static void stop() {
+            if (worker != null) { worker.shutdownNow(); worker = null; }
+        }
+
+        public static void enqueue(String ip, Consumer<GeoEntry> callback) {
+            if (ip == null || ip.isBlank() || isPrivate(ip)) {
+                callback.accept(null);
+                return;
+            }
+            GeoEntry hit = cacheGet(ip);
+            if (hit != null) { callback.accept(hit); return; }
+            QUEUE.offer(new GeoRequest(ip, callback));
+        }
+
+        public static GeoEntry cacheGet(String ip) {
+            GeoEntry e = CACHE.get(ip);
+            if (e == null) return null;
+            long ageH = Duration.between(e.fetchedAt, Instant.now()).toHours();
+            if (ageH >= Config.get().geoCacheHours) { CACHE.remove(ip); return null; }
+            return e;
+        }
+
+        public static int cacheSize() { return CACHE.size(); }
+        public static int queueSize() { return QUEUE.size(); }
+
+        private static void drainOne() {
+            GeoRequest req = QUEUE.poll();
+            if (req == null) return;
+            try {
+                GeoEntry entry = fetch(req.ip);
+                if (entry != null) {
+                    CACHE.put(req.ip, entry);
+                    req.callback.accept(entry);
+                } else req.callback.accept(null);
+            } catch (Throwable t) {
+                LOGGER.warn("geo lookup failed for {}", req.ip, t);
+                req.callback.accept(null);
+            }
+        }
+
+        private static GeoEntry fetch(String ip) throws Exception {
+            String fields = "status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,mobile,proxy,hosting,query";
+            URI uri = URI.create("http://" + Config.get().geoApiHost + "/json/" + ip + "?fields=" + fields);
+            HttpRequest request = HttpRequest.newBuilder(uri).GET()
+                    .timeout(Duration.ofSeconds(10)).build();
+            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) return null;
+            JsonObject o = JsonParser.parseString(response.body()).getAsJsonObject();
+            if (!"success".equals(str(o, "status"))) return null;
+            return new GeoEntry(
+                    str(o, "query"), str(o, "country"), str(o, "countryCode"),
+                    str(o, "region"), str(o, "regionName"), str(o, "city"), str(o, "zip"),
+                    str(o, "timezone"), str(o, "isp"), str(o, "org"), str(o, "as"),
+                    num(o, "lat"), num(o, "lon"),
+                    bool(o, "proxy"), bool(o, "hosting"), bool(o, "mobile"),
+                    Instant.now());
+        }
+
+        private static String str(JsonObject o, String k) {
+            try { return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : null; }
+            catch (Throwable t) { return null; }
+        }
+        private static double num(JsonObject o, String k) {
+            try { return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsDouble() : 0.0; }
+            catch (Throwable t) { return 0.0; }
+        }
+        private static boolean bool(JsonObject o, String k) {
+            try { return o.has(k) && !o.get(k).isJsonNull() && o.get(k).getAsBoolean(); }
+            catch (Throwable t) { return false; }
+        }
+        private static boolean isPrivate(String ip) {
+            if (ip == null) return true;
+            if (ip.startsWith("127.") || ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+            if (ip.startsWith("172.")) {
+                try {
+                    int second = Integer.parseInt(ip.split("\\.")[1]);
+                    if (second >= 16 && second <= 31) return true;
+                } catch (Throwable ignored) {}
+            }
+            if (ip.equals("0.0.0.0") || ip.equals("::1") || ip.startsWith("fe80:") || ip.startsWith("fc") || ip.startsWith("fd")) return true;
+            return false;
+        }
+        public static boolean isPrivateIp(String ip) { return isPrivate(ip); }
+    }
+
+    
+    @Override
+    public void onInitialize() {
+        Config.load();
+        ioExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "Qtivelxg-IO"); t.setDaemon(true); return t;
+        });
+
+        ServerLifecycleEvents.SERVER_STARTED.register(s -> {
+            server = s;
+            LogManager.init();
+            GeoService.start();
+            loadPersistentSessions();
+            coordScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "Qtivelxg-Coord"); t.setDaemon(true); return t;
+            });
+            startCoordScheduler();
+            LOGGER.info("[Qtivelxg] v3.9.1 ready | dir={} | coord={}s | geo={}",
+                    Config.get().logDir, Config.get().coordIntervalSeconds, Config.get().geoApiHost);
+        });
+
+        ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
+            stopCoordScheduler();
+            GeoService.stop();
+            savePersistentSessions();
+            if (coordScheduler != null) { coordScheduler.shutdownNow(); coordScheduler = null; }
+            ExecutorService io = ioExecutor;
+            if (io != null) {
+                io.shutdown();
+                try { io.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                ioExecutor = null;
+            }
+            server = null;
+        });
+
+        
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, srv) -> {
+            ServerPlayerEntity p = handler.getPlayer();
+            String name = p.getGameProfile().name();
+            UUID uuid = p.getUuid();
+            String ip = p.getIp();
+            Instant now = Instant.now();
+            Vec3d pos = p.getEntityPos();
+            String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
+
+            SessionRecord rec = SESSIONS.computeIfAbsent(uuid, k -> new SessionRecord(k, name));
+            rec.name = name; rec.joinTime = now; rec.lastSeen = now;
+            if (rec.firstJoin == null) rec.firstJoin = now;
+            rec.joinCount++;
+            String prevIp = rec.lastIp; rec.lastIp = ip;
+            rec.lastLoginPos = pos; rec.lastLoginDim = dim; rec.lastLoginAt = now;
+
+            String shared = "";
+            if (Config.get().sharedIpFlag) {
+                long n = srv.getPlayerManager().getPlayerList().stream()
+                        .filter(o -> !o.getUuid().equals(uuid) && ip.equals(o.getIp())).count();
+                if (n > 0) {
+                    shared = " [SHARED-IP count=" + (n + 1) + "]";
+                    rec.anomalyCounts.merge("SHARED_IP", 1, Integer::sum);
+                }
+            }
+
+            if (Config.get().logIps) {
+                String ipFlag = prevIp != null && !prevIp.equals(ip) ? " [IP-CHANGE old=" + prevIp + "]" : "";
+                if (!ipFlag.isEmpty()) rec.anomalyCounts.merge("IP_CHANGE", 1, Integer::sum);
+                LogManager.append(LogManager.IPS, String.format("[%s] %s (%s) -> %s%s%s",
+                        now, name, uuid, ip, ipFlag, shared));
+            }
+            if (Config.get().logActivity) {
+                LogManager.append(LogManager.ACTIVITY, String.format(
+                        "[%s] %s joined from %s at %.2f, %.2f, %.2f in %s",
+                        now, name, ip, pos.x, pos.y, pos.z, dim));
+            }
+            if (Config.get().logLoginLocs) {
+                LogManager.append(LogManager.LOGIN, String.format(
+                        "[%s] %s (%s) logged in at %.2f, %.2f, %.2f in %s | ip=%s",
+                        now, name, uuid, pos.x, pos.y, pos.z, dim, ip));
+            }
+
+            
+            if (Config.get().logReal) {
+                final String fName = name, fUuid = uuid.toString(), fIp = ip, fDim = dim;
+                final double fx = pos.x, fy = pos.y, fz = pos.z;
+                final Instant fNow = now;
+                GeoService.enqueue(ip, entry -> {
+                    String geoPart = entry == null
+                            ? (GeoService.isPrivateIp(ip) ? "geo=private" : "geo=unavailable")
+                            : entry.oneLine();
+                    String line = String.format(
+                            "[%s] %s (%s) ip=%s | mc=%.2f,%.2f,%.2f dim=%s | %s | brand=unavailable(server-only) device=unknown(requires client mod)",
+                            fNow, fName, fUuid, fIp, fx, fy, fz, fDim, geoPart);
+                    LogManager.append(LogManager.REAL, line);
+                });
+            }
+        });
+
+        
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, srv) -> {
+            ServerPlayerEntity p = handler.getPlayer();
+            Instant now = Instant.now();
+            SessionRecord rec = SESSIONS.get(p.getUuid());
+            if (rec == null) return;
+            Vec3d pos = p.getEntityPos();
+            String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
+            rec.lastSeen = now; rec.lastLeave = now;
+            rec.lastLogoutPos = pos; rec.lastLogoutDim = dim; rec.lastLogoutAt = now;
+            long session = rec.joinTime == null ? 0 : Duration.between(rec.joinTime, now).toMillis();
+            rec.totalPlayMillis += session;
+
+            if (Config.get().logActivity) LogManager.append(LogManager.ACTIVITY, String.format(
+                    "[%s] %s disconnected at %.2f, %.2f, %.2f in %s (session=%s total=%s joins=%d)",
+                    now, rec.name, pos.x, pos.y, pos.z, dim,
+                    fmtDur(Duration.ofMillis(session)), fmtDur(Duration.ofMillis(rec.totalPlayMillis)), rec.joinCount));
+            if (Config.get().logSessions) LogManager.append(LogManager.SESSIONS, String.format(
+                    "[%s] %s (%s) joins=%d totalPlay=%s lastIp=%s",
+                    now, rec.name, p.getUuid(), rec.joinCount,
+                    fmtDur(Duration.ofMillis(rec.totalPlayMillis)), rec.lastIp));
+            if (Config.get().logLogoutLocs) LogManager.append(LogManager.LOGOUT, String.format(
+                    "[%s] %s (%s) logged out at %.2f, %.2f, %.2f in %s | session=%s total=%s joins=%d",
+                    now, rec.name, p.getUuid(), pos.x, pos.y, pos.z, dim,
+                    fmtDur(Duration.ofMillis(session)), fmtDur(Duration.ofMillis(rec.totalPlayMillis)), rec.joinCount));
+            if (Config.get().persistSessions) savePersistentSessions();
+        });
+
+        
+        ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register((player, origin, dest) -> {
+            if (!Config.get().logActivity) return;
+            LogManager.append(LogManager.ACTIVITY, String.format("[%s] %s dim %s -> %s",
+                    Instant.now(), player.getGameProfile().name(),
+                    origin.getRegistryKey().getValue(), dest.getRegistryKey().getValue()));
+        });
+
+        
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, ds) -> {
+            if (!(entity instanceof ServerPlayerEntity p)) return;
+            Instant now = Instant.now();
+            Vec3d pos = p.getEntityPos();
+            String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
+            String attacker = ds.getAttacker() != null ? ds.getAttacker().getName().getString() : "-";
+            SessionRecord rec = SESSIONS.computeIfAbsent(p.getUuid(), k -> new SessionRecord(k, p.getGameProfile().name()));
+            rec.deaths++; rec.lastDeathPos = pos; rec.lastDeathDim = dim;
+            rec.lastDeathAt = now; rec.lastDeathCause = ds.getName();
+            if (Config.get().logDeaths) LogManager.append(LogManager.DEATHS, String.format(
+                    "[%s] %s (%s) died at %.2f, %.2f, %.2f in %s | cause=%s attacker=%s",
+                    now, rec.name, p.getUuid(), pos.x, pos.y, pos.z, dim, ds.getName(), attacker));
+            if (Config.get().logDeathLocs) LogManager.append(LogManager.DEATHLOCS, String.format(
+                    "[%s] %s (%s) died at %.2f, %.2f, %.2f in %s | cause=%s attacker=%s | deaths=%d",
+                    now, rec.name, p.getUuid(), pos.x, pos.y, pos.z, dim, ds.getName(), attacker, rec.deaths));
+        });
+
+        
+        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
+            if (!Config.get().logChat) return;
+            String content;
+            try { content = message.getContent().getString(); }
+            catch (Throwable t) { content = String.valueOf(message); }
+            LogManager.append(LogManager.CHAT, String.format("[%s] %s (%s): %s",
+                    Instant.now(), sender.getGameProfile().name(), sender.getUuidAsString(), content));
+        });
+
+        CommandRegistrationCallback.EVENT.register((d, ra, env) -> registerCommands(d));
+        LOGGER.info("[Qtivelxg] initialized");
+    }
+
+    
+    private static Path persistPath() {
+        Path b = LogManager.dir();
+        return (b == null ? Path.of(Config.get().logDir).toAbsolutePath() : b).resolve("sessions.json");
+    }
+
+    private static void loadPersistentSessions() {
+        if (!Config.get().persistSessions) return;
+        Path f = persistPath();
+        if (!Files.exists(f)) return;
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(f)).getAsJsonObject();
+            JsonObject data = root.has("data") ? root.getAsJsonObject("data") : root;
+            for (var e : data.entrySet()) {
+                try {
+                    UUID uuid = UUID.fromString(e.getKey());
+                    JsonObject o = e.getValue().getAsJsonObject();
+                    SessionRecord r = SESSIONS.computeIfAbsent(uuid, k -> new SessionRecord(k, get(o, "name")));
+                    r.name = get(o, "name");
+                    r.joinCount = o.has("joinCount") ? o.get("joinCount").getAsInt() : 0;
+                    r.totalPlayMillis = o.has("totalPlayMillis") ? o.get("totalPlayMillis").getAsLong() : 0;
+                    r.distanceMoved = o.has("distanceMoved") ? o.get("distanceMoved").getAsDouble() : 0;
+                    r.deaths = o.has("deaths") ? o.get("deaths").getAsInt() : 0;
+                    r.lastIp = get(o, "lastIp");
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) { LOGGER.warn("persistent load failed", t); }
+    }
+
+    private static void savePersistentSessions() {
+        if (!Config.get().persistSessions) return;
+        try {
+            JsonObject data = new JsonObject();
+            for (SessionRecord r : SESSIONS.values()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("name", r.name);
+                o.addProperty("joinCount", r.joinCount);
+                o.addProperty("totalPlayMillis", r.totalPlayMillis);
+                o.addProperty("distanceMoved", r.distanceMoved);
+                o.addProperty("deaths", r.deaths);
+                o.addProperty("lastIp", r.lastIp);
+                data.add(r.uuid.toString(), o);
+            }
+            JsonObject root = new JsonObject();
+            root.add("data", data);
+            Files.createDirectories(persistPath().getParent());
+            Files.writeString(persistPath(), new GsonBuilder().setPrettyPrinting().create().toJson(root));
+        } catch (Throwable t) { LOGGER.warn("persistent save failed", t); }
+    }
+
+    private static String get(JsonObject o, String k) {
+        return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : null;
+    }
+
+    
+    private static void startCoordScheduler() {
+        stopCoordScheduler();
+        if (coordScheduler == null || !Config.get().logCoords) return;
+        long interval = Math.max(30L, Config.get().coordIntervalSeconds);
+        coordFuture = coordScheduler.scheduleAtFixedRate(Qtivelxg::coordDump, interval, interval, TimeUnit.SECONDS);
+    }
+
+    private static void stopCoordScheduler() {
+        if (coordFuture != null) { coordFuture.cancel(false); coordFuture = null; }
+    }
+
+    private static void coordDump() {
+        MinecraftServer srv = server;
+        if (srv == null) return;
+        srv.execute(() -> {
+            try {
+                var players = srv.getPlayerManager().getPlayerList();
+                if (players.isEmpty()) return;
+                Instant now = Instant.now();
+                int moveT = Config.get().coordDeltaThreshold, farT = Config.get().coordTeleportThreshold;
+                int speedT = Config.get().speedSuspicionBlocksPerSecond, afkT = Config.get().afkThresholdSeconds;
+                int interval = Math.max(1, Config.get().coordIntervalSeconds);
+                StringBuilder sb = new StringBuilder("=== coord dump @ ").append(now).append(" ===\n");
+
+                for (ServerPlayerEntity p : players) {
+                    Vec3d pos = p.getEntityPos();
+                    String dim = p.getEntityWorld().getRegistryKey().getValue().toString();
+                    SessionRecord rec = SESSIONS.computeIfAbsent(p.getUuid(), k -> new SessionRecord(k, p.getGameProfile().name()));
+                    List<String> flags = new ArrayList<>();
+                    boolean first = rec.lastPos == null || rec.lastDim == null;
+                    boolean dimChanged = !first && !rec.lastDim.equals(dim);
+                    double maxDelta = 0;
+
+                    if (!first && !dimChanged) {
+                        maxDelta = Math.max(Math.abs(pos.x - rec.lastPos.x),
+                                Math.max(Math.abs(pos.y - rec.lastPos.y), Math.abs(pos.z - rec.lastPos.z)));
+                    }
+                    if (dimChanged) flags.add("DIM=" + dim);
+                    if (!first && !dimChanged) {
+                        double speed = maxDelta / interval;
+                        if (maxDelta < 0.5) {
+                            long idle = rec.lastSignificantMove != null ? Duration.between(rec.lastSignificantMove, now).toSeconds() : 0;
+                            flags.add(idle >= afkT ? "AFK=" + shortDur(idle) : "IDLE");
+                        } else if (maxDelta > farT) {
+                            flags.add(String.format("FAR=%.0f", maxDelta));
+                            rec.anomalyCounts.merge("FAR", 1, Integer::sum);
+                        } else {
+                            flags.add(String.format("MOVE=%.1f", maxDelta));
+                            rec.distanceMoved += maxDelta;
+                        }
+                        if (speed > speedT) {
+                            flags.add(String.format("SPEED=%.0f", speed));
+                            rec.anomalyCounts.merge("SPEED", 1, Integer::sum);
+                        }
+                        if (maxDelta > 1.0) rec.lastSignificantMove = now;
+                    }
+                    if (pos.y < -64 || pos.y > 320) {
+                        flags.add(String.format("OOB_Y=%.0f", pos.y));
+                        rec.anomalyCounts.merge("OOB_Y", 1, Integer::sum);
+                    }
+                    if (rec.lastSignificantMove == null) rec.lastSignificantMove = now;
+                    rec.lastPos = pos; rec.lastDim = dim; rec.lastSeen = now;
+
+                    String fs = flags.isEmpty() ? "" : " [" + String.join(" ", flags) + "]";
+                    sb.append(String.format("%s | %s | %.2f, %.2f, %.2f | %s%s%n",
+                            rec.name, p.getUuid(), pos.x, pos.y, pos.z, dim, fs));
+
+                    rec.invHistory.addLast(new InventorySnapshot(now, serializeInv(p)));
+                    while (rec.invHistory.size() > Math.max(1, Config.get().inventoryHistoryDepth)) rec.invHistory.removeFirst();
+                }
+                LogManager.append(LogManager.LOCS, sb.toString());
+                if (Config.get().persistSessions) savePersistentSessions();
+            } catch (Throwable t) { LOGGER.error("coord dump failed", t); }
+        });
+    }
+
+    
+    private static void registerCommands(CommandDispatcher<ServerCommandSource> d) {
+        d.register(CommandManager.literal("activelog")
+            .requires(s -> s.getPermissions().hasPermission(
+                    new Permission.Level(PermissionLevel.fromLevel(2))))
+            .then(CommandManager.literal("status").executes(ctx -> feedback(ctx, String.format(
+                "Qtivelxg v3.9.1 | dir=%s | coord=%ss | geo=%s cache=%d queue=%d | real=%s | dropped=%d",
+                Config.get().logDir, Config.get().coordIntervalSeconds, Config.get().geoApiHost,
+                GeoService.cacheSize(), GeoService.queueSize(), Config.get().logReal, LogManager.dropped()))))
+            .then(CommandManager.literal("reload").executes(ctx -> {
+                Config.load(); LogManager.init(); startCoordScheduler(); GeoService.start();
+                return feedback(ctx, "config reloaded; schedulers restarted");
+            }))
+            .then(CommandManager.literal("coords")
+                .executes(ctx -> coordsAll(ctx))
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> coordsOne(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("ips").executes(ctx -> ipsAll(ctx))
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> ipOne(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("ip")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> ipOne(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("session")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> session(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("stats")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> stats(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("anomalies")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> anomalies(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("geo")
+                .then(CommandManager.literal("cache").executes(ctx -> feedback(ctx, String.format(
+                    "geo cache=%d queue=%d ttl=%dh rate=%d/min",
+                    GeoService.cacheSize(), GeoService.queueSize(),
+                    Config.get().geoCacheHours, Config.get().geoRateLimitPerMinute))))
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> geoPlayer(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("geoip")
+                .then(CommandManager.argument("ip", StringArgumentType.word())
+                    .executes(ctx -> geoIp(ctx, StringArgumentType.getString(ctx, "ip")))))
+            .then(CommandManager.literal("real")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> realPlayer(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("device")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> device(ctx, StringArgumentType.getString(ctx, "player")))))
+            .then(CommandManager.literal("inventory")
+                .then(CommandManager.literal("all").executes(ctx -> {
+                    var list = ctx.getSource().getServer().getPlayerManager().getPlayerList();
+                    if (list.isEmpty()) return error(ctx, "no players online");
+                    for (ServerPlayerEntity p : list) feedback(ctx, formatInv(p));
+                    return 1;
+                }))
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .suggests((c, b) -> { suggestPlayers(c, b); return b.buildFuture(); })
+                    .executes(ctx -> {
+                        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(StringArgumentType.getString(ctx, "player"));
+                        if (p == null) return error(ctx, "not online");
+                        return feedback(ctx, formatInv(p));
+                    })
+                    .then(CommandManager.literal("history").executes(ctx -> {
+                        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(StringArgumentType.getString(ctx, "player"));
+                        if (p == null) return error(ctx, "not online");
+                        SessionRecord r = SESSIONS.get(p.getUuid());
+                        if (r == null || r.invHistory.isEmpty()) return error(ctx, "no snapshots");
+                        StringBuilder sb = new StringBuilder("=== SNAPSHOT HISTORY: " + r.name + " ===\n");
+                        int i = 1;
+                        for (InventorySnapshot s : r.invHistory) {
+                            sb.append("--- #").append(i++).append(" @ ").append(s.takenAt).append(" ---\n").append(s.serialized).append("\n");
+                        }
+                        return feedback(ctx, sb.toString());
+                    }))))
+            .then(CommandManager.literal("search")
+                .then(CommandManager.argument("player", StringArgumentType.word())
+                    .executes(ctx -> search(ctx, StringArgumentType.getString(ctx, "player"), null))
+                    .then(CommandManager.argument("file", StringArgumentType.word())
+                        .suggests((c, b) -> { for (String k : fileKeys()) b.suggest(k); return b.buildFuture(); })
+                        .executes(ctx -> search(ctx, StringArgumentType.getString(ctx, "player"), StringArgumentType.getString(ctx, "file"))))))
+            .then(CommandManager.literal("dump")
+                .then(CommandManager.argument("target", StringArgumentType.word())
+                    .suggests((c, b) -> { for (String k : fileKeys()) b.suggest(k); return b.buildFuture(); })
+                    .executes(ctx -> {
+                        String f = fileFor(StringArgumentType.getString(ctx, "target"));
+                        if (f == null) return error(ctx, "unknown target");
+                        return dump(ctx, f);
+                    })))
+            .then(CommandManager.literal("top")
+                .then(CommandManager.argument("metric", StringArgumentType.word())
+                    .suggests((c, b) -> { for (String k : new String[]{"playtime","joins","deaths","distance"}) b.suggest(k); return b.buildFuture(); })
+                    .executes(ctx -> top(ctx, StringArgumentType.getString(ctx, "metric")))))
+        );
+    }
+
+    
+    private static int geoPlayer(CommandContext<ServerCommandSource> ctx, String name) {
+        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (p == null) return error(ctx, "not online: " + name);
+        String ip = p.getIp();
+        GeoEntry cached = GeoService.cacheGet(ip);
+        if (cached != null) return feedback(ctx, geoLine(name, ip, cached));
+        feedback(ctx, "queued geolocation for " + name + " (" + ip + ")â€¦");
+        final ServerCommandSource src = ctx.getSource();
+        GeoService.enqueue(ip, e -> {
+            String msg = e == null ? "geo unavailable for " + name + " (" + ip + ")" : geoLine(name, ip, e);
+            server.execute(() -> src.sendFeedback(() -> Text.literal(msg), false));
+        });
+        return 1;
+    }
+
+    private static int geoIp(CommandContext<ServerCommandSource> ctx, String ip) {
+        GeoEntry cached = GeoService.cacheGet(ip);
+        if (cached != null) return feedback(ctx, geoLine("ip", ip, cached));
+        feedback(ctx, "queued geolocation for " + ip + "â€¦");
+        final ServerCommandSource src = ctx.getSource();
+        GeoService.enqueue(ip, e -> {
+            String msg = e == null ? "geo unavailable for " + ip : geoLine("ip", ip, e);
+            server.execute(() -> src.sendFeedback(() -> Text.literal(msg), false));
+        });
+        return 1;
+    }
+
+    private static String geoLine(String name, String ip, GeoEntry e) {
+        return String.format("%s (%s) | %s", name, ip, e.oneLine());
+    }
+
+    private static int realPlayer(CommandContext<ServerCommandSource> ctx, String name) {
+        SessionRecord r = findRecord(name);
+        if (r == null) return error(ctx, "no record for " + name);
+        String ip = r.lastIp;
+        GeoEntry e = ip != null ? GeoService.cacheGet(ip) : null;
+        StringBuilder sb = new StringBuilder("=== REAL: " + r.name + " ===\n");
+        sb.append("ip: ").append(ip == null ? "-" : ip).append("\n");
+        if (e != null) sb.append("geo: ").append(e.oneLine()).append("\n");
+        else if (ip != null && GeoService.isPrivateIp(ip)) sb.append("geo: private\n");
+        else sb.append("geo: not cached â€” run /activelog geo ").append(name).append("\n");
+        sb.append("joins: ").append(r.joinCount).append(" | deaths: ").append(r.deaths)
+          .append(" | totalPlay: ").append(fmtDur(Duration.ofMillis(r.totalPlayMillis))).append("\n");
+        if (r.lastLoginPos != null) sb.append("lastLogin: ").append(loc(r.lastLoginPos, r.lastLoginDim, r.lastLoginAt)).append("\n");
+        if (r.lastLogoutPos != null) sb.append("lastLogout: ").append(loc(r.lastLogoutPos, r.lastLogoutDim, r.lastLogoutAt)).append("\n");
+        if (r.lastDeathPos != null) sb.append("lastDeath: ").append(loc(r.lastDeathPos, r.lastDeathDim, r.lastDeathAt)).append(" (").append(r.lastDeathCause).append(")\n");
+        sb.append("brand: unavailable(server-only) | device: unknown(requires client mod)");
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int device(CommandContext<ServerCommandSource> ctx, String name) {
+        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (p == null) return error(ctx, "not online: " + name);
+        return feedback(ctx, "device " + name + ": brand=unavailable(server-only) device=unknown(requires client mod)\n"
+                + "A server-only mod cannot read the client's OS, CPU, or GPU. Client brand is sent during configuration "
+                + "but has no public getter on ServerPlayNetworkHandler in Yarn 1.21.x.");
+    }
+
+    
+    private static int coordsAll(CommandContext<ServerCommandSource> ctx) {
+        var list = ctx.getSource().getServer().getPlayerManager().getPlayerList();
+        if (list.isEmpty()) return error(ctx, "no players online");
+        StringBuilder sb = new StringBuilder("=== ONLINE COORDS ===\n");
+        for (ServerPlayerEntity p : list) {
+            Vec3d pos = p.getEntityPos();
+            sb.append(String.format("%s: %.2f, %.2f, %.2f (%s)%n", p.getGameProfile().name(),
+                    pos.x, pos.y, pos.z, p.getEntityWorld().getRegistryKey().getValue()));
+        }
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int coordsOne(CommandContext<ServerCommandSource> ctx, String name) {
+        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (p == null) return error(ctx, "not online: " + name);
+        Vec3d pos = p.getEntityPos();
+        return feedback(ctx, String.format("%s: %.2f, %.2f, %.2f (%s)%n", name,
+                pos.x, pos.y, pos.z, p.getEntityWorld().getRegistryKey().getValue()));
+    }
+
+    private static int ipsAll(CommandContext<ServerCommandSource> ctx) {
+        var list = ctx.getSource().getServer().getPlayerManager().getPlayerList();
+        if (list.isEmpty()) return error(ctx, "no players online");
+        StringBuilder sb = new StringBuilder("=== ONLINE IPS ===\n");
+        for (ServerPlayerEntity p : list) sb.append(p.getGameProfile().name()).append(" -> ").append(p.getIp()).append("\n");
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int ipOne(CommandContext<ServerCommandSource> ctx, String name) {
+        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (p == null) return error(ctx, "not online: " + name);
+        return feedback(ctx, name + " -> " + p.getIp());
+    }
+
+    private static int session(CommandContext<ServerCommandSource> ctx, String name) {
+        ServerPlayerEntity p = ctx.getSource().getServer().getPlayerManager().getPlayer(name);
+        if (p == null) return error(ctx, "not online: " + name);
+        SessionRecord r = SESSIONS.get(p.getUuid());
+        if (r == null) return error(ctx, "no session");
+        long cur = r.joinTime != null ? Duration.between(r.joinTime, Instant.now()).toMillis() : 0;
+        return feedback(ctx, String.format("session %s | joins=%d | totalPlay=%s | current=%s | lastIp=%s",
+                r.name, r.joinCount, fmtDur(Duration.ofMillis(r.totalPlayMillis)), fmtDur(Duration.ofMillis(cur)), r.lastIp));
+    }
+
+    private static int stats(CommandContext<ServerCommandSource> ctx, String name) {
+        SessionRecord r = findRecord(name);
+        if (r == null) return error(ctx, "no record for " + name);
+        StringBuilder sb = new StringBuilder("=== STATS: " + r.name + " ===\n");
+        sb.append("joins: ").append(r.joinCount).append("\ntotalPlay: ").append(fmtDur(Duration.ofMillis(r.totalPlayMillis)))
+          .append("\ndistanceMoved: ").append(String.format("%.1f blocks", r.distanceMoved))
+          .append("\ndeaths: ").append(r.deaths).append("\nlastIp: ").append(r.lastIp).append("\n");
+        if (r.lastLoginPos != null) sb.append("lastLogin: ").append(loc(r.lastLoginPos, r.lastLoginDim, r.lastLoginAt)).append("\n");
+        if (r.lastLogoutPos != null) sb.append("lastLogout: ").append(loc(r.lastLogoutPos, r.lastLogoutDim, r.lastLogoutAt)).append("\n");
+        if (r.lastDeathPos != null) sb.append("lastDeath: ").append(loc(r.lastDeathPos, r.lastDeathDim, r.lastDeathAt)).append(" (").append(r.lastDeathCause).append(")\n");
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int anomalies(CommandContext<ServerCommandSource> ctx, String name) {
+        SessionRecord r = findRecord(name);
+        if (r == null) return error(ctx, "no record for " + name);
+        if (r.anomalyCounts.isEmpty()) return feedback(ctx, r.name + " â€” no anomalies");
+        StringBuilder sb = new StringBuilder("=== ANOMALIES: " + r.name + " ===\n");
+        r.anomalyCounts.forEach((k, v) -> sb.append(k).append(": ").append(v).append("\n"));
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int search(CommandContext<ServerCommandSource> ctx, String player, String fileKey) {
+        String lower = player.toLowerCase(Locale.ROOT);
+        int cap = Math.max(1, Config.get().searchLineCap);
+        List<String> keys = fileKey != null ? List.of(fileKey) : List.of(fileKeys());
+        List<String> matches = new ArrayList<>();
+        for (String k : keys) {
+            String f = fileFor(k);
+            if (f == null) continue;
+            String content = LogManager.read(f);
+            if ("(empty)".equals(content)) continue;
+            for (String line : content.split("\\R")) {
+                if (line.toLowerCase(Locale.ROOT).contains(lower)) {
+                    matches.add("[" + k + "] " + line);
+                    if (matches.size() >= cap) break;
+                }
+            }
+            if (matches.size() >= cap) break;
+        }
+        if (matches.isEmpty()) return error(ctx, "no matches for '" + player + "'");
+        StringBuilder sb = new StringBuilder("=== SEARCH: " + player + " (" + matches.size() + (matches.size() >= cap ? "+" : "") + ") ===\n");
+        for (String m : matches) sb.append(m).append("\n");
+        return feedback(ctx, sb.toString());
+    }
+
+    private static int top(CommandContext<ServerCommandSource> ctx, String metric) {
+        List<SessionRecord> all = new ArrayList<>(SESSIONS.values());
+        Comparator<SessionRecord> c;
+        switch (metric.toLowerCase(Locale.ROOT)) {
+            case "playtime" -> c = Comparator.comparingLong((SessionRecord r) -> -r.totalPlayMillis);
+            case "joins" -> c = Comparator.comparingInt((SessionRecord r) -> -r.joinCount);
+            case "deaths" -> c = Comparator.comparingInt((SessionRecord r) -> -r.deaths);
+            case "distance" -> c = Comparator.comparingDouble((SessionRecord r) -> -r.distanceMoved);
+            default -> { return error(ctx, "metric: playtime, joins, deaths, distance"); }
+        }
+        all.sort(c);
+        StringBuilder sb = new StringBuilder("=== TOP " + metric + " ===\n");
+        int i = 1;
+        for (SessionRecord r : all) {
+            if (i > 10) break;
+            String v = switch (metric.toLowerCase(Locale.ROOT)) {
+                case "playtime" -> fmtDur(Duration.ofMillis(r.totalPlayMillis));
+                case "joins" -> String.valueOf(r.joinCount);
+                case "deaths" -> String.valueOf(r.deaths);
+                case "distance" -> String.format("%.1f blocks", r.distanceMoved);
+                default -> "?";
+            };
+            sb.append(String.format("%2d. %-16s %s%n", i++, r.name, v));
+        }
+        return feedback(ctx, sb.toString());
+    }
+
+    
+    private static String[] fileKeys() {
+        return new String[]{"ips","locs","activity","sessions","chat","deaths","login","logout","deathlocs","real"};
+    }
+
+    private static String fileFor(String key) {
+        return switch (key.toLowerCase(Locale.ROOT)) {
+            case "ips" -> LogManager.IPS;
+            case "locs" -> LogManager.LOCS;
+            case "activity" -> LogManager.ACTIVITY;
+            case "sessions" -> LogManager.SESSIONS;
+            case "chat" -> LogManager.CHAT;
+            case "deaths" -> LogManager.DEATHS;
+            case "login" -> LogManager.LOGIN;
+            case "logout" -> LogManager.LOGOUT;
+            case "deathlocs" -> LogManager.DEATHLOCS;
+            case "real" -> LogManager.REAL;
+            default -> null;
+        };
+    }
+
+    private static SessionRecord findRecord(String name) {
+        for (SessionRecord r : SESSIONS.values())
+            if (r.name != null && r.name.equalsIgnoreCase(name)) return r;
+        return null;
+    }
+
+    private static String loc(Vec3d pos, String dim, Instant at) {
+        return pos == null ? "(none)" : String.format("%.2f, %.2f, %.2f in %s @ %s", pos.x, pos.y, pos.z, dim, at);
+    }
+
+    private static void suggestPlayers(CommandContext<ServerCommandSource> ctx,
+                                       com.mojang.brigadier.suggestion.SuggestionsBuilder b) {
+        for (ServerPlayerEntity p : ctx.getSource().getServer().getPlayerManager().getPlayerList())
+            b.suggest(p.getGameProfile().name());
+        for (SessionRecord r : SESSIONS.values()) if (r.name != null) b.suggest(r.name);
+    }
+
+    private static int feedback(CommandContext<ServerCommandSource> ctx, String msg) {
+        int size = Math.max(200, Config.get().commandChunkChars);
+        for (String chunk : chunk(msg, size)) ctx.getSource().sendFeedback(() -> Text.literal(chunk), false);
+        return 1;
+    }
+
+    private static int error(CommandContext<ServerCommandSource> ctx, String msg) {
+        ctx.getSource().sendError(Text.literal(msg));
+        return 0;
+    }
+
+    private static List<String> chunk(String s, int size) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < s.length(); i += size) out.add(s.substring(i, Math.min(s.length(), i + size)));
+        if (out.isEmpty()) out.add("");
+        return out;
+    }
+
+    private static int dump(CommandContext<ServerCommandSource> ctx, String file) {
+        String content = LogManager.read(file);
+        int max = Math.max(200, Config.get().commandChunkChars);
+        if (content.length() > max) {
+            feedback(ctx, "(" + file + " tail, " + content.length() + " chars)");
+            content = content.substring(content.length() - max);
+        }
+        return feedback(ctx, file + ":\n" + content);
+    }
+
+    
+    private static String serializeInv(ServerPlayerEntity p) {
+        StringBuilder sb = new StringBuilder();
+        var inv = p.getInventory();
+        for (int i = 0; i < 36; i++) slot(sb, String.format("[%02d]", i), inv.getStack(i));
+        String[] a = {"boots","leggings","chest","head"};
+        for (int i = 0; i < 4; i++) slot(sb, "[ARMOR-" + a[i] + "]", inv.getStack(36 + i));
+        slot(sb, "[OFFHAND]", inv.getStack(40));
+        var ender = p.getEnderChestInventory();
+        for (int i = 0; i < ender.size(); i++) slot(sb, String.format("[ENDER-%02d]", i), ender.getStack(i));
+        return sb.toString().trim();
+    }
+
+    private static String formatInv(ServerPlayerEntity p) {
+        return "=== INVENTORY: " + p.getGameProfile().name() + " (" + p.getUuidAsString() + ") ===\n" + serializeInv(p);
+    }
+
+    private static void slot(StringBuilder sb, String prefix, ItemStack st) {
+        if (st.isEmpty()) return;
+        sb.append(prefix).append(" ").append(Registries.ITEM.getId(st.getItem()))
+          .append(" x").append(st.getCount());
+        if (st.getCustomName() != null) sb.append(" name=\"").append(st.getName().getString()).append("\"");
+        if (st.isDamageable()) sb.append(" dmg=").append(st.getDamage()).append("/").append(st.getMaxDamage());
+        try {
+            var ench = st.get(net.minecraft.component.DataComponentTypes.ENCHANTMENTS);
+            if (ench != null && !ench.isEmpty()) {
+                sb.append(" ench={");
+                boolean first = true;
+                for (var e : ench.getEnchantmentEntries()) {
+                    if (!first) sb.append(",");
+                    first = false;
+                    String id;
+                    try { id = e.getKey().getIdAsString(); }
+                    catch (Throwable t) { id = e.getKey().toString(); }
+                    sb.append(id).append(":").append(e.getIntValue());
+                }
+                sb.append("}");
+            }
+        } catch (Throwable ignored) {}
+        sb.append("\n");
+    }
+
+    
+    private static String fmtDur(Duration d) {
+        return String.format("%dh%02dm%02ds", d.toHours(), d.toMinutesPart(), d.toSecondsPart());
+    }
+
+    private static String shortDur(long s) {
+        long h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
+        if (h > 0) return String.format("%dh%02dm", h, m);
+        if (m > 0) return String.format("%dm%02ds", m, sec);
+        return sec + "s";
+    }
+}
